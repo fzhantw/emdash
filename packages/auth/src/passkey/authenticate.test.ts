@@ -1,4 +1,11 @@
-import { createHash, generateKeyPairSync, sign } from "node:crypto";
+import {
+	createHash,
+	createPrivateKey,
+	createPublicKey,
+	generateKeyPairSync,
+	sign,
+	type KeyObject,
+} from "node:crypto";
 
 import {
 	createAssertionSignatureMessage,
@@ -68,13 +75,15 @@ function createValidAssertion(
 		userVerified?: boolean;
 		challenge?: string;
 		signatureCounter?: number;
+		privateKey?: KeyObject;
 	} = {},
 ) {
 	const rpId = opts.rpId ?? config.rpId;
 	const origin = opts.origin ?? config.origins[0];
 	if (!origin) throw new Error("origin must be defined for createValidAssertion");
-	const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
-	const jwk = publicKey.export({ format: "jwk" });
+	const privateKey =
+		opts.privateKey ?? generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey;
+	const jwk = createPublicKey(privateKey).export({ format: "jwk" });
 	if (typeof jwk.x !== "string" || typeof jwk.y !== "string") {
 		throw new Error("Failed to export test public key");
 	}
@@ -520,6 +529,84 @@ describe("authenticateWithPasskey", () => {
 
 		const user = await authenticateWithPasskey(config, adapter, response, challengeStore);
 		expect(user).toMatchObject({ id: "user_1" });
+	});
+
+	it.each([
+		{
+			name: "one leading zero byte in y",
+			zeros: 1,
+			x: "QZjMyjbukVn-8EPpDy89M2O1zCqdBQfby-orznLvYl0",
+			y: "AHVQ9a9v3Vs7XKLYhOc0iev6OHsnzViJGIM2anNIP1k",
+			d: "0nxA1LDNnwqd3t1oJW9cEd1QlS4jjt6YdaGsUeGSPWk",
+		},
+		{
+			name: "two leading zero bytes in y",
+			zeros: 2,
+			x: "enMs4nt-waeB5WfGVvq4E2WSEVPJJhsjVL2zi4v-I_M",
+			y: "AABdIXCutQUcNGH02Q3QPChRKJ2Iv92f8rthpf-vM8w",
+			d: "VFAREv5PRqsVwOfZb0dWvAzBrkK0qHQl3UO7iM-uDeI",
+		},
+	])("accepts a credential stored with y shifted left: $name", async ({ zeros, x, y, d }) => {
+		const {
+			credential: validCredential,
+			response,
+			challengeStore,
+		} = createValidAssertion({
+			privateKey: createPrivateKey({
+				format: "jwk",
+				key: { kty: "EC", crv: "P-256", x, y, d },
+			}),
+		});
+		const shifted = new Uint8Array(65);
+		shifted.set(validCredential.publicKey.slice(0, 33));
+		shifted.set(validCredential.publicKey.slice(33 + zeros), 33);
+
+		await expect(
+			verifyAuthenticationResponse(
+				config,
+				response,
+				{ ...validCredential, publicKey: shifted },
+				challengeStore,
+			),
+		).resolves.toMatchObject({ credentialId: validCredential.id });
+	});
+
+	it("accepts a correctly stored key whose y ends in a zero byte", async () => {
+		const {
+			credential: validCredential,
+			response,
+			challengeStore,
+		} = createValidAssertion({
+			privateKey: createPrivateKey({
+				format: "jwk",
+				key: {
+					kty: "EC",
+					crv: "P-256",
+					x: "T4KLzBJmQaB13Rz6h4R7YWCDPFHt1D6ONBrHKR5KkNA",
+					y: "_-ty7IUPYYkdAztjwr4y5NVyAHwOK3GAdERQEECPwQA",
+					d: "xkQ4Ebefi9cj40irtdkBL3l3guQzaoFslKb43l7_uHE",
+				},
+			}),
+		});
+
+		await expect(
+			verifyAuthenticationResponse(config, response, validCredential, challengeStore),
+		).resolves.toMatchObject({ credentialId: validCredential.id });
+	});
+
+	it("rejects a stored key that is not on the curve", async () => {
+		const { credential: validCredential, response, challengeStore } = createValidAssertion();
+		const publicKey = validCredential.publicKey.slice();
+		publicKey.fill(0, 33);
+
+		await expect(
+			verifyAuthenticationResponse(
+				config,
+				response,
+				{ ...validCredential, publicKey },
+				challengeStore,
+			),
+		).rejects.toMatchObject({ code: "invalid_signature" });
 	});
 
 	it("throws a typed error for an unsupported algorithm", async () => {

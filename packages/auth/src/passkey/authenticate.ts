@@ -10,6 +10,7 @@ import {
 	p256,
 	decodeSEC1PublicKey,
 	decodePKIXECDSASignature,
+	ECDSAPublicKey,
 } from "@oslojs/crypto/ecdsa";
 import {
 	decodePKIXRSAPublicKey,
@@ -278,7 +279,7 @@ export async function verifyAuthenticationResponse<Type extends string, Context>
 
 	if (credential.algorithm === coseAlgorithmES256) {
 		// Verify ECDSA signature
-		const ecdsaPublicKey = decodeSEC1PublicKey(p256, publicKeyBytes);
+		const ecdsaPublicKey = decodeStoredES256PublicKey(publicKeyBytes);
 		const ecdsaSignature = decodeAssertionSignature(signature);
 		signatureValid = verifyECDSASignature(ecdsaPublicKey, hash, ecdsaSignature);
 	} else if (credential.algorithm === coseAlgorithmRS256) {
@@ -306,6 +307,21 @@ export async function verifyAuthenticationResponse<Type extends string, Context>
 		newCounter: authData.signatureCounter,
 	};
 	return !contextResult.present ? verified : { ...verified, challengeContext: contextResult.value };
+}
+
+/**
+ * `encodeSEC1Uncompressed()` in `@oslojs/crypto` drops the leading zero bytes of y and
+ * leaves the zeros at the end, so a stored key can hold y shifted left by whole bytes.
+ * Such a point is not on the curve; a key that is on the curve is returned unchanged.
+ */
+function decodeStoredES256PublicKey(bytes: Uint8Array): ECDSAPublicKey {
+	const stored = decodeSEC1PublicKey(p256, bytes);
+	let y = stored.y;
+	while (y !== 0n && !p256.isOnCurve({ x: stored.x, y })) {
+		if (y % 256n !== 0n) return stored;
+		y /= 256n;
+	}
+	return new ECDSAPublicKey(p256, stored.x, y);
 }
 
 function isAtomicChallengeStore(
